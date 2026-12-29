@@ -1,4 +1,8 @@
-# ZensImageBed 超详细实战教程：从 0 到 1 搭建一个可长期使用的 Cloudflare R2 图床
+> [!WARNING]
+> 本文留作 v1 历史资料。v2 使用 Cloudflare Workers、R2 和 D1，请按 [新版部署及迁移说明](./README.md) 操作。
+> 如果旧桶开放外链，请先隔离 `.imagebed/` 目录并检查曾经写入的明文密钥。
+
+# ZensImageBed v1 部署教程（已归档）
 
 > 适合人群：小白、个人开发者、博客作者、独立开发者  
 > 技术栈：Next.js 15 + Cloudflare R2 + Cloudflare KV + Edge Runtime  

@@ -1,46 +1,74 @@
 {
   "name": "imagebed-zens",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
+  "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "IMAGES": {
+        "description": "保存原图的 R2 桶。升级旧站时请绑定原桶。"
+      },
+      "DB": {
+        "description": "图库索引、标签、排序和密钥摘要。首次安装请使用新 D1 数据库。"
+      },
+      "ADMIN_PASSWORD": {
+        "description": "图库管理员密码。请使用独立的强密码。"
+      },
+      "SESSION_SECRET": {
+        "description": "用于登录和上传签名。请使用独立随机值，至少 32 个字符，可运行 openssl rand -hex 32 生成。"
+      }
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
-    "dev": "next dev",
+    "dev": "npm run preview",
     "build": "next build",
-    "cf:build": "npx @cloudflare/next-on-pages@1",
-    "start": "next start",
-    "lint": "next lint",
-    "typecheck": "tsc --noEmit"
+    "cf:build": "npm run build",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "db:remote": "wrangler d1 migrations apply DB --remote",
+    "preview": "npm run build && npm run db:local && npm start",
+    "start": "wrangler dev --local",
+    "setup": "node scripts/setup.mjs",
+    "deploy": "npm run db:remote && wrangler deploy --keep-vars",
+    "deploy:upgrade": "npm run build && wrangler d1 migrations apply DB --remote --config wrangler.local.jsonc && wrangler deploy --keep-vars --config wrangler.local.jsonc --secrets-file .env.production.json",
+    "verify": "npm run lint && npm run typecheck && npm test && npm run build && npm run check:worker",
+    "check:worker": "wrangler deploy --dry-run --outdir .wrangler/check",
+    "lint": "eslint app components lib worker scripts tests",
+    "typecheck": "tsc --noEmit && tsc --project worker",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@hookform/resolvers": "^3.9.0",
-    "@radix-ui/react-checkbox": "^1.1.4",
     "@radix-ui/react-dialog": "^1.1.4",
-    "@radix-ui/react-progress": "^1.1.1",
-    "@radix-ui/react-slot": "^1.1.1",
-    "@radix-ui/react-tabs": "^1.1.2",
-    "@tanstack/react-query": "^5.80.6",
+    "@tanstack/react-query": "^5.109.0",
     "aws4fetch": "^1.0.20",
-    "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "date-fns": "^4.1.0",
     "exifr": "^7.1.3",
-    "framer-motion": "^12.23.0",
-    "jose": "^5.9.6",
-    "lucide-react": "^0.523.0",
-    "next": "^15.3.5",
+    "image-size": "^2.0.2",
+    "jose": "^6.2.0",
+    "lucide-react": "^0.577.0",
+    "next": "16.5.3",
     "next-themes": "^0.4.4",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "react-hook-form": "^7.62.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "sonner": "^2.0.6",
     "tailwind-merge": "^3.3.1",
     "zod": "^4.0.5"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4.1.11",
-    "@types/node": "^22.15.31",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "tailwindcss": "^4.1.11",
-    "typescript": "^5.8.3"
+    "@cloudflare/workers-types": "5.20261225.1",
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "0.28.2",
+    "eslint": "^10.0.0",
+    "prettier": "^3.6.0",
+    "eslint-config-next": "16.5.3",
+    "miniflare": "5.20261217.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~5.9.3",
+    "wrangler": "4.177.0"
   }
 }

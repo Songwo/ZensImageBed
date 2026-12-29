@@ -1,12 +1,5 @@
-import { redirect } from "next/navigation";
-import { getIsAuthed } from "@/lib/auth";
-import { UploadPanel } from "@/components/upload-panel";
-
-export const runtime = "edge";
-
-export default async function UploadPage() {
-  const authed = await getIsAuthed();
-  if (!authed) redirect("/login");
-
-  return <UploadPanel />;
+import Workspace from "@/components/workspace";
+export const metadata = { title: "上传图片" };
+export default function Upload() {
+  return <Workspace openUpload />;
 }

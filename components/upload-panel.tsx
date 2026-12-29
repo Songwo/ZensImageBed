@@ -1,214 +1,481 @@
 "use client";
-
-import { useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
-import { motion } from "framer-motion";
-import exifr from "exifr";
-import { ImagePlus, Loader2, LogOut, Sparkles, UploadCloud } from "lucide-react";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Folder,
+  LoaderCircle,
+  RotateCw,
+  Settings2,
+  UploadCloud,
+  X,
+} from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { formatBytes } from "@/lib/utils";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Progress } from "@/components/ui/progress";
-import { ThemeToggle } from "@/components/theme-toggle";
+import { copy, link, type Format } from "@/lib/client";
+import { runUpload, type Job } from "@/lib/upload";
+import { suggestTags } from "@/lib/image";
+import type { GalleryStats } from "@/types/gallery";
+import { FormatSelector } from "./formats";
 
-type UploadItem = {
-  id: string;
-  file: File;
-  preview: string;
-  progress: number;
-  status: "pending" | "uploading" | "done" | "error";
-  error?: string;
-  aiTags: string[];
-  exif?: string;
-};
-
-function aiTagger(filename: string, exif?: string) {
-  const base = filename.toLowerCase();
-  const raw = base.split(/[-_.\s]+/g).filter((s) => s.length > 2);
-  const hints = ["screenshot", "avatar", "poster", "banner", "photo", "travel", "food"].filter((h) => base.includes(h));
-  if (exif?.toLowerCase().includes("iphone")) hints.push("iphone");
-  return Array.from(new Set([...raw.slice(0, 4), ...hints]));
+interface Props {
+  stats?: GalleryStats;
+  format: Format;
+  changeFormat: (v: Format) => void;
+  initialOpen: boolean;
+  activeFolder: string;
+  fileInput: RefObject<HTMLInputElement | null>;
+  onFilesAdded: () => void;
 }
-
-function xhrUpload(url: string, file: File, headers: Record<string, string>, onProgress: (value: number) => void) {
-  return new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("PUT", url);
-    Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) {
-        onProgress(Math.round((event.loaded / event.total) * 100));
-      }
+export default function UploadPanel({
+  stats,
+  format,
+  changeFormat,
+  initialOpen,
+  activeFolder,
+  fileInput,
+  onFilesAdded,
+}: Props) {
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [options, setOptions] = useState(initialOpen);
+  const [folder, setFolder] = useState<string | null>(null);
+  const [tags, setTags] = useState("");
+  const [compress, setCompress] = useState(false);
+  const [privateMetadata, setPrivacy] = useState(false);
+  const [drag, setDrag] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const previews = useRef(new Set<string>());
+  const controllers = useRef(new Map<string, AbortController>());
+  const qc = useQueryClient();
+  const maxCount = stats?.maxFiles ?? 20;
+  const maxSize = stats?.maxFileSize ?? 10485760;
+  const pending = jobs.filter(
+    (j) =>
+      j.status === "waiting" ||
+      j.status === "failed" ||
+      j.status === "canceled",
+  );
+  const done = jobs.flatMap((j) => (j.result ? [j.result] : []));
+  const dest = folder ?? activeFolder;
+  const suggestions = suggestTags(pending.map((j) => j.file.name));
+  const manualTags = tags
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  useEffect(() => {
+    const urls = previews.current,
+      requests = controllers.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      requests.forEach((c) => c.abort());
     };
-    xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`Upload failed: ${xhr.status}`)));
-    xhr.onerror = () => reject(new Error("Network error"));
-    xhr.send(file);
-  });
-}
-
-export function UploadPanel() {
-  const router = useRouter();
-  const [items, setItems] = useState<UploadItem[]>([]);
-  const [manualTags, setManualTags] = useState("");
-  const [folder, setFolder] = useState("");
-  const [uploading, setUploading] = useState(false);
-
-  const pendingCount = useMemo(() => items.filter((i) => i.status !== "done").length, [items]);
-
-  const handleLogout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
-    router.refresh();
-  };
-
-  const onFiles = async (files: FileList | null) => {
-    if (!files?.length) return;
-    const list = Array.from(files).slice(0, Number(process.env.NEXT_PUBLIC_MAX_FILES_PER_UPLOAD ?? 20));
-
-    const next = await Promise.all(
-      list.map(async (file) => {
-        const exifData = await exifr.parse(file, ["Make", "Model", "DateTimeOriginal"]).catch(() => null);
-        const exif = exifData ? [exifData.Make, exifData.Model, exifData.DateTimeOriginal].filter(Boolean).join(" ") : undefined;
-        return {
-          id: crypto.randomUUID(),
-          file,
-          preview: URL.createObjectURL(file),
-          progress: 0,
-          status: "pending" as const,
-          aiTags: aiTagger(file.name, exif),
-          exif
-        };
-      })
-    );
-
-    setItems((prev) => [...prev, ...next].slice(0, 20));
-  };
-
-  const startUpload = async () => {
-    if (!items.length) return;
-    setUploading(true);
-    const tagsFromInput = manualTags.split(",").map((t) => t.trim()).filter(Boolean);
-
-    const presignRes = await fetch("/api/upload/presign", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        files: items.map((it) => ({
-          filename: it.file.name,
-          contentType: it.file.type || "application/octet-stream",
-          size: it.file.size,
-          tags: Array.from(new Set([...tagsFromInput, ...it.aiTags])),
-          folder: folder || undefined,
-          exif: it.exif
-        }))
-      })
-    });
-
-    if (!presignRes.ok) {
-      toast.error((await presignRes.json().catch(() => ({ message: "签名失败" }))).message);
-      setUploading(false);
+  }, []);
+  useEffect(() => {
+    if (!busy) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [busy]);
+  function add(files: File[]) {
+    if (!files.length) return;
+    if (busy) {
+      toast.info("请等待本批上传完成后再添加");
       return;
     }
-
-    const { items: signedItems } = await presignRes.json() as {
-      items: Array<{ signedUrl: string; signedHeaders?: Record<string, string> }>;
-    };
-
-    const resultFlags: boolean[] = [];
-    for (let idx = 0; idx < items.length; idx += 1) {
-      setItems((prev) => prev.map((x, i) => (i === idx ? { ...x, status: "uploading" } : x)));
-      try {
-        await xhrUpload(signedItems[idx].signedUrl, items[idx].file, signedItems[idx].signedHeaders ?? {}, (progress) => {
-          setItems((prev) => prev.map((x, i) => (i === idx ? { ...x, progress } : x)));
-        });
-        setItems((prev) => prev.map((x, i) => (i === idx ? { ...x, status: "done", progress: 100 } : x)));
-        resultFlags.push(true);
-      } catch (error) {
-        setItems((prev) => prev.map((x, i) => (i === idx ? { ...x, status: "error", error: (error as Error).message } : x)));
-        resultFlags.push(false);
+    const room = maxCount - jobs.length;
+    if (files.length > room) {
+      toast.error("本批最多 " + maxCount + " 张，请先清空已完成项目或分批上传");
+      return;
+    }
+    const next = files.map((file): Job => {
+      const preview = URL.createObjectURL(file);
+      previews.current.add(preview);
+      return {
+        id: crypto.randomUUID(),
+        file,
+        preview,
+        status: "waiting",
+        progress: 0,
+      };
+    });
+    setJobs((prev) => [...prev, ...next]);
+    setCollapsed(false);
+    onFilesAdded();
+  }
+  useEffect(() => {
+    function paste(e: ClipboardEvent) {
+      if (
+        (e.target as HTMLElement)?.closest(
+          "input,textarea,[contenteditable], [role=dialog]",
+        )
+      )
+        return;
+      const files = Array.from(e.clipboardData?.files || []).filter((f) =>
+        f.type.startsWith("image/"),
+      );
+      if (files.length) {
+        e.preventDefault();
+        add(files);
       }
     }
-
-    setUploading(false);
-    if (resultFlags.every(Boolean)) {
-      toast.success("上传完成，正在跳转图库");
-      router.push("/gallery");
-      router.refresh();
-    } else {
-      toast.warning("部分上传失败，请重试");
+    function over(e: DragEvent) {
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+        setDrag(true);
+      }
     }
-  };
-
+    function leave(e: DragEvent) {
+      if (!e.relatedTarget) setDrag(false);
+    }
+    function drop(e: DragEvent) {
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+        setDrag(false);
+        add(Array.from(e.dataTransfer.files));
+      }
+    }
+    window.addEventListener("paste", paste);
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("paste", paste);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+    };
+  });
+  function discard(items: Job[]) {
+    const ids = new Set(items.map((j) => j.id));
+    items.forEach((j) => {
+      previews.current.delete(j.preview);
+      URL.revokeObjectURL(j.preview);
+    });
+    setJobs((prev) => prev.filter((j) => !ids.has(j.id)));
+  }
+  const update = (id: string, patch: Partial<Job>) =>
+    setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, ...patch } : j)));
+  async function start(batch: Job[]) {
+    if (busy || !batch.length) return;
+    setBusy(true);
+    const config = {
+      tags,
+      folder: dest,
+      compress,
+      privateMetadata,
+      maxSize,
+      direct: Boolean(stats?.directR2),
+    };
+    const queue = [...batch];
+    for (const j of queue) controllers.current.set(j.id, new AbortController());
+    let errors = 0;
+    async function worker() {
+      while (queue.length) {
+        const j = queue.shift()!;
+        const controller = controllers.current.get(j.id)!;
+        if (controller.signal.aborted) {
+          controllers.current.delete(j.id);
+          continue;
+        }
+        update(j.id, { progress: 0, status: "running", error: undefined });
+        try {
+          const result = await runUpload(j, config, controller.signal, (p) =>
+            update(j.id, { progress: p }),
+          );
+          update(j.id, { result, progress: 100, status: "done" });
+        } catch (e) {
+          if (controller.signal.aborted) update(j.id, { status: "canceled" });
+          else {
+            errors++;
+            update(j.id, { status: "failed", error: (e as Error).message });
+          }
+        } finally {
+          controllers.current.delete(j.id);
+        }
+      }
+    }
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(3, batch.length) }, worker),
+      );
+    } finally {
+      setBusy(false);
+      void qc.invalidateQueries({ queryKey: ["gallery"] });
+      if (errors) toast.error(errors + " 张上传失败，可单独重试");
+    }
+  }
   return (
-    <main className="min-h-screen bg-[linear-gradient(135deg,var(--background),var(--muted))] p-4 md:p-8">
-      <div className="mx-auto flex w-full max-w-7xl flex-col gap-6">
-        <header className="flex items-center justify-between rounded-2xl border bg-card/70 p-4 backdrop-blur">
-          <div>
-            <h1 className="font-heading text-2xl font-bold">上传中心</h1>
-            <p className="text-sm text-muted-foreground">预签名直传 R2，支持 EXIF 与 AI 自动标签</p>
-          </div>
-          <div className="flex items-center gap-2">
-            <ThemeToggle />
-            <Button variant="outline" onClick={() => router.push("/gallery")}>图库</Button>
-            <Button variant="outline" onClick={() => router.push("/settings/apikeys")}>API 密钥</Button>
-            <Button variant="ghost" onClick={handleLogout}><LogOut className="mr-2 h-4 w-4" />退出</Button>
-          </div>
-        </header>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>批量上传</CardTitle>
-            <CardDescription>拖拽或点击添加图片，单次最多 20 张</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <label className="flex min-h-44 cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-primary/40 bg-primary/5 text-center transition hover:bg-primary/10">
-              <UploadCloud className="mb-3 h-8 w-8 text-primary" />
-              <p className="font-medium">拖拽图片到这里，或点击选择文件</p>
-              <p className="text-xs text-muted-foreground">支持多图、自动读取 EXIF、AI 标签建议</p>
-              <input type="file" className="hidden" multiple accept="image/*" onChange={(e) => void onFiles(e.target.files)} />
-            </label>
-
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <Label>手动标签（逗号分隔）</Label>
-                <Input placeholder="travel, cover, screenshot" value={manualTags} onChange={(e) => setManualTags(e.target.value)} />
-              </div>
-              <div className="space-y-2">
-                <Label>文件夹（可选）</Label>
-                <Input placeholder="portfolio / docs" value={folder} onChange={(e) => setFolder(e.target.value)} />
-              </div>
+    <section className="uploader" aria-label="上传工作区">
+      {drag && (
+        <div className="drop-overlay">
+          <UploadCloud />
+          松开以添加图片
+        </div>
+      )}
+      <input
+        type="file"
+        hidden
+        aria-label="选择图片文件"
+        ref={fileInput}
+        accept="image/jpeg,image/png,image/gif,image/webp,image/avif"
+        multiple
+        onChange={(e) => {
+          add(Array.from(e.target.files || []));
+          e.target.value = "";
+        }}
+      />
+      <div className={"dropbox " + (jobs.length ? "compact" : "")}>
+        <button
+          type="button"
+          className="drop-main"
+          onClick={() => fileInput.current?.click()}
+          disabled={busy}
+        >
+          <span className="upload-symbol">
+            <UploadCloud />
+          </span>
+          <span>
+            <strong>
+              {jobs.length ? "继续添加，或" : "把图片拖到这里，或"}{" "}
+              <em>选择文件</em>
+            </strong>
+            <small>
+              支持粘贴 · 单张 {formatBytes(maxSize)} 内 · 每批 {maxCount} 张
+            </small>
+          </span>
+        </button>
+        <button
+          className="drop-setting"
+          title="上传选项"
+          aria-label="上传选项"
+          aria-expanded={options}
+          onClick={() => setOptions(!options)}
+        >
+          <Settings2 /> <span>上传选项</span>
+        </button>
+      </div>
+      {options && (
+        <fieldset className="upload-settings" disabled={busy}>
+          <label>
+            保存目录
+            <input
+              value={dest}
+              onChange={(e) => setFolder(e.target.value)}
+              placeholder="根目录"
+              list="known-folders"
+            />
+          </label>
+          <label>
+            标签
+            <input
+              value={tags}
+              onChange={(e) => setTags(e.target.value)}
+              placeholder="旅行，封面"
+            />
+          </label>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={compress}
+              onChange={(e) => setCompress(e.target.checked)}
+            />{" "}
+            转 WebP
+          </label>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={privateMetadata}
+              onChange={(e) => setPrivacy(e.target.checked)}
+            />{" "}
+            清除拍摄信息
+          </label>
+          {(compress || privateMetadata) && (
+            <small className="settings-help">
+              仅处理 JPEG 和 PNG。
+              {compress
+                ? "静态图最长边缩至 2400 像素以内，动图保留原格式。"
+                : ""}
+              {privateMetadata
+                ? "移除 EXIF、定位和文本信息，JPEG 的方向标记也会移除。其他格式请关闭此选项后单独上传。"
+                : ""}
+            </small>
+          )}
+          {!!suggestions.length && (
+            <div className="suggestions">
+              <span>文件名标签建议</span>
+              {suggestions.map((name) => {
+                const active = manualTags.includes(name);
+                return (
+                  <button
+                    type="button"
+                    key={name}
+                    aria-pressed={active}
+                    onClick={() =>
+                      setTags(
+                        (active
+                          ? manualTags.filter((t) => t !== name)
+                          : [...manualTags, name]
+                        ).join(", "),
+                      )
+                    }
+                  >
+                    {active ? "✓ " : "+ "}
+                    {name}
+                  </button>
+                );
+              })}
             </div>
-
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {items.map((item) => (
-                <motion.div key={item.id} layout className="rounded-xl border bg-background p-3">
-                  <img src={item.preview} alt={item.file.name} className="mb-2 h-40 w-full rounded-lg object-cover" />
-                  <p className="line-clamp-1 text-sm font-medium">{item.file.name}</p>
-                  <p className="text-xs text-muted-foreground">{formatBytes(item.file.size)}</p>
-                  <div className="mt-2 flex items-center gap-1 text-[11px] text-muted-foreground">
-                    <Sparkles className="h-3 w-3" />{item.aiTags.join(", ") || "无建议标签"}
+          )}
+        </fieldset>
+      )}
+      <datalist id="known-folders">
+        {stats?.folders.map((f) => (
+          <option key={f.name} value={f.name} />
+        ))}
+      </datalist>
+      {!!jobs.length && (
+        <div className="queue">
+          <div className="queue-head">
+            <button
+              className="inline"
+              onClick={() => setCollapsed(!collapsed)}
+              aria-expanded={!collapsed}
+            >
+              <ChevronDown className={collapsed ? "fold" : ""} />
+              <b>本次上传</b> {done.length} / {jobs.length}
+            </button>
+            <FormatSelector value={format} change={changeFormat} />
+            <button
+              className="quiet"
+              disabled={busy}
+              onClick={() => discard(jobs)}
+            >
+              清空列表
+            </button>
+          </div>
+          {!collapsed && (
+            <div className="queue-list">
+              {jobs.map((j) => (
+                <div key={j.id} className="queue-row">
+                  <img src={j.preview} alt="" />
+                  <div className="queue-name">
+                    <b>{j.result?.filename || j.file.name}</b>
+                    <small className={j.error ? "error" : ""}>
+                      {j.status === "failed"
+                        ? j.error
+                        : j.status === "canceled"
+                          ? "已取消"
+                          : j.status === "running"
+                            ? j.progress + "%"
+                            : formatBytes(j.file.size) +
+                              (j.result && j.result.size !== j.file.size
+                                ? " → " + formatBytes(j.result.size)
+                                : "")}
+                    </small>
+                    {j.status === "running" && (
+                      <progress value={j.progress} max={100} />
+                    )}
                   </div>
-                  <Progress className="mt-2" value={item.progress} />
-                  <p className="mt-1 text-xs">
-                    {item.status === "uploading" && <span>上传中...</span>}
-                    {item.status === "done" && <span className="text-green-600">完成</span>}
-                    {item.status === "error" && <span className="text-red-500">失败: {item.error}</span>}
-                    {item.status === "pending" && <span className="text-muted-foreground">等待上传</span>}
-                  </p>
-                </motion.div>
+                  {j.result ? (
+                    <>
+                      <input
+                        className="queue-url"
+                        readOnly
+                        value={link(j.result, format)}
+                        onFocus={(e) => e.target.select()}
+                        aria-label="图片链接"
+                      />
+                      <button
+                        className="quiet success"
+                        onClick={() => copy(link(j.result!, format))}
+                      >
+                        <Copy />
+                        复制
+                      </button>
+                    </>
+                  ) : (
+                    <span className="queue-state">
+                      {j.status === "running" ? (
+                        <LoaderCircle className="spin" />
+                      ) : j.status === "waiting" ? (
+                        "待上传"
+                      ) : (
+                        <button
+                          className="quiet"
+                          disabled={busy}
+                          onClick={() => start([j])}
+                        >
+                          <RotateCw />
+                          重试
+                        </button>
+                      )}
+                    </span>
+                  )}
+                  <button
+                    className="icon"
+                    aria-label={busy ? "取消上传" : "移除项目"}
+                    disabled={busy && !!j.result}
+                    onClick={() => {
+                      if (!busy) discard([j]);
+                      else {
+                        controllers.current.get(j.id)?.abort();
+                        update(j.id, { status: "canceled" });
+                      }
+                    }}
+                  >
+                    <X />
+                  </button>
+                </div>
               ))}
             </div>
-
-            <Button onClick={startUpload} disabled={!items.length || uploading} className="w-full md:w-auto">
-              {uploading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <ImagePlus className="mr-2 h-4 w-4" />}
-              {uploading ? `上传中 (${pendingCount})` : "开始上传"}
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
-    </main>
+          )}
+          <div className="queue-actions">
+            <span className="muted inline">
+              {done.length === jobs.length ? (
+                <>
+                  <Check />
+                  已全部上传
+                </>
+              ) : (
+                <>
+                  <Folder />
+                  {dest || "根目录"}
+                </>
+              )}
+            </span>
+            {done.length > 0 && (
+              <button
+                className="secondary"
+                onClick={() =>
+                  copy(done.map((j) => link(j, format)).join("\n"))
+                }
+              >
+                <Copy />
+                复制全部 {format}
+              </button>
+            )}
+            {(pending.length > 0 || busy) && (
+              <button
+                disabled={busy}
+                className="primary"
+                onClick={() => start(pending)}
+              >
+                {busy
+                  ? "正在上传…"
+                  : pending.every((j) => j.status !== "waiting")
+                    ? "重试未完成项"
+                    : "开始上传"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }

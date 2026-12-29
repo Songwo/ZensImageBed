@@ -1,449 +1,593 @@
 "use client";
-
-import { useEffect, useMemo, useRef, useState, type DragEvent, type SyntheticEvent } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { format, isThisWeek, isToday } from "date-fns";
-import { AnimatePresence, motion } from "framer-motion";
 import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type DragEvent,
+} from "react";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Check,
+  CheckSquare,
   Copy,
-  Folder,
+  FolderInput,
+  Heart,
   ImageOff,
   LayoutGrid,
   List,
-  Loader2,
-  LogOut,
-  Search,
-  Trash2
+  LoaderCircle,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { ThemeToggle } from "@/components/theme-toggle";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
+import { copy, link, message, request, type Format } from "@/lib/client";
+import { formatBytes } from "@/lib/utils";
+import type {
+  GalleryPage,
+  GalleryStats,
+  ImageItem,
+  View,
+} from "@/types/gallery";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
-  DialogHeader,
   DialogTitle,
-  DialogTrigger
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cn, formatBytes } from "@/lib/utils";
+} from "./ui/dialog";
+import Viewer from "./viewer";
+import { FormatSelector } from "./formats";
 
-type GroupId = "today" | "week" | "older";
-
-type ImageItem = {
-  key: string;
-  url: string;
-  filename: string;
-  size: number;
-  uploadedAt: string;
-  tags: string[];
-  folder: string | null;
-  exif: string | null;
-};
-
-type ApiPage = {
-  items: ImageItem[];
-  hasMore: boolean;
-  nextCursor: string | null;
-};
-
-type GroupOrders = Record<GroupId, string[]>;
-
-const SECTION_ORDER: GroupId[] = ["today", "week", "older"];
-const SECTION_LABEL: Record<GroupId, string> = {
-  today: "今天",
-  week: "本周",
-  older: "更早"
-};
-
-function buildThumb(url: string) {
-  try {
-    const u = new URL(url);
-    return `${u.origin}/cdn-cgi/image/width=400,quality=85,format=auto/${url}`;
-  } catch {
-    return url;
-  }
+interface Props {
+  view: View;
+  folder: string;
+  search: string;
+  tag: string;
+  setTag: (t: string) => void;
+  stats?: GalleryStats;
+  format: Format;
+  changeFormat: (f: Format) => void;
+  clear: () => void;
+  choose: () => void;
 }
-
-function handleThumbError(event: SyntheticEvent<HTMLImageElement>, originalUrl: string) {
-  const img = event.currentTarget;
-  if (img.dataset.fallbackApplied === "1") return;
-  img.dataset.fallbackApplied = "1";
-  img.src = originalUrl;
-}
-
-function groupIdFromDate(date: string): GroupId {
-  const d = new Date(date);
-  if (isToday(d)) return "today";
-  if (isThisWeek(d, { weekStartsOn: 1 })) return "week";
-  return "older";
-}
-
-function linkFormats(url: string, alt: string) {
-  return {
-    url,
-    markdown: `![${alt}](${url})`,
-    html: `<img src="${url}" alt="${alt}" width="800" />`,
-    bbcode: `[img]${url}[/img]`
-  };
-}
-
-function reorder<T>(arr: T[], from: number, to: number) {
-  const next = [...arr];
-  const [item] = next.splice(from, 1);
-  next.splice(to, 0, item);
-  return next;
-}
-
-function emptyGroupOrders(): GroupOrders {
-  return { today: [], week: [], older: [] };
-}
-
-function serializeGroups(groups: GroupOrders) {
-  return JSON.stringify(groups);
-}
-
-function parseDragPayload(event: DragEvent<HTMLDivElement>) {
-  const raw = event.dataTransfer.getData("text/plain");
-  try {
-    return JSON.parse(raw) as { key: string; group: GroupId };
-  } catch {
-    return null;
-  }
-}
-
-export function GalleryPanel() {
-  const qc = useQueryClient();
-  const loaderRef = useRef<HTMLDivElement>(null);
-  const [view, setView] = useState("grid");
-  const [search, setSearch] = useState("");
-  const [tag, setTag] = useState("");
-  const [selected, setSelected] = useState<string[]>([]);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [groupOrders, setGroupOrders] = useState<GroupOrders>(emptyGroupOrders);
-  const [orderDirty, setOrderDirty] = useState(false);
-  const orderInitializedRef = useRef(false);
-  const lastSavedOrderRef = useRef(serializeGroups(emptyGroupOrders()));
-
-  const orderQuery = useQuery({
-    queryKey: ["image-order"],
-    queryFn: async () => {
-      const res = await fetch("/api/images/order");
-      if (!res.ok) throw new Error("读取排序失败");
-      return res.json() as Promise<{ groups: GroupOrders; updatedAt: string | null; backend: "kv" | "r2" }>;
-    }
+const dateLabel = (date: string) => {
+  const d = new Date(date),
+    now = new Date();
+  if (d.toDateString() === now.toDateString()) return "今天";
+  now.setDate(now.getDate() - 1);
+  if (d.toDateString() === now.toDateString()) return "昨天";
+  return d.toLocaleDateString("zh-CN", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
   });
-
-  const query = useInfiniteQuery({
-    queryKey: ["images", search, tag],
-    queryFn: async ({ pageParam }: { pageParam?: string }) => {
-      const params = new URLSearchParams({ limit: "24" });
-      if (pageParam) params.set("cursor", pageParam);
-      if (search) params.set("search", search);
-      if (tag) params.set("tag", tag);
-      const res = await fetch(`/api/images?${params.toString()}`);
-      if (!res.ok) throw new Error("加载失败");
-      return res.json() as Promise<ApiPage>;
-    },
-    initialPageParam: undefined as string | undefined,
-    getNextPageParam: (last) => (last.hasMore ? (last.nextCursor ?? undefined) : undefined)
-  });
-
-  const flat = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
-
-  const itemsByGroup = useMemo(() => {
-    const grouped: Record<GroupId, ImageItem[]> = { today: [], week: [], older: [] };
-    flat.forEach((item) => {
-      grouped[groupIdFromDate(item.uploadedAt)].push(item);
-    });
-    return grouped;
-  }, [flat]);
-
-  useEffect(() => {
-    if (!flat.length) return;
-
-    setGroupOrders((prev) => {
-      const savedGroups = orderQuery.data?.groups ?? emptyGroupOrders();
-      const next = emptyGroupOrders();
-
-      SECTION_ORDER.forEach((groupId) => {
-        const currentKeys = new Set(itemsByGroup[groupId].map((i) => i.key));
-        const baseOrder = orderInitializedRef.current ? prev[groupId] : savedGroups[groupId];
-        const exist = baseOrder.filter((k) => currentKeys.has(k));
-        const incoming = itemsByGroup[groupId].map((i) => i.key).filter((k) => !exist.includes(k));
-        next[groupId] = [...exist, ...incoming];
-      });
-
-      if (!orderInitializedRef.current) {
-        orderInitializedRef.current = true;
-        lastSavedOrderRef.current = serializeGroups(next);
-      }
-
-      return next;
-    });
-  }, [flat, itemsByGroup, orderQuery.data]);
-
-  useEffect(() => {
-    if (!orderDirty) return;
-    const timer = window.setTimeout(async () => {
-      const serialized = serializeGroups(groupOrders);
-      if (serialized === lastSavedOrderRef.current) {
-        setOrderDirty(false);
-        return;
-      }
-
-      const res = await fetch("/api/images/order", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ groups: groupOrders })
-      });
-
-      if (!res.ok) {
-        toast.error("分组排序保存失败");
-        return;
-      }
-
-      const payload = await res.json() as { backend: "kv" | "r2" };
-      lastSavedOrderRef.current = serialized;
-      setOrderDirty(false);
-      toast.success(`分组排序已保存（${payload.backend.toUpperCase()}）`);
-    }, 700);
-
-    return () => window.clearTimeout(timer);
-  }, [groupOrders, orderDirty]);
-
-  const sortedByGroup = useMemo(() => {
-    const result: Record<GroupId, ImageItem[]> = { today: [], week: [], older: [] };
-    SECTION_ORDER.forEach((groupId) => {
-      const map = new Map(itemsByGroup[groupId].map((i) => [i.key, i]));
-      const ordered = groupOrders[groupId].map((key) => map.get(key)).filter(Boolean) as ImageItem[];
-      result[groupId] = ordered;
-    });
-    return result;
-  }, [itemsByGroup, groupOrders]);
-
-  const sortedItems = useMemo(() => SECTION_ORDER.flatMap((g) => sortedByGroup[g]), [sortedByGroup]);
-
-  useEffect(() => {
-    if (!loaderRef.current) return;
-    const io = new IntersectionObserver((entries) => {
-      if (entries[0]?.isIntersecting && query.hasNextPage && !query.isFetchingNextPage) {
-        void query.fetchNextPage();
-      }
-    });
-    io.observe(loaderRef.current);
-    return () => io.disconnect();
-  }, [query]);
-
-  const onCopy = async (text: string) => {
-    await navigator.clipboard.writeText(text);
-    toast.success("已复制");
-  };
-
-  const deleteKeys = async (keys: string[]) => {
-    const res = await fetch("/api/images/delete", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ keys })
-    });
-
-    if (!res.ok) {
-      toast.error("删除失败");
-      return;
-    }
-
-    toast.success(`已删除 ${keys.length} 张`);
-    setSelected([]);
-    setDeleteOpen(false);
-    setGroupOrders((prev) => ({
-      today: prev.today.filter((key) => !keys.includes(key)),
-      week: prev.week.filter((key) => !keys.includes(key)),
-      older: prev.older.filter((key) => !keys.includes(key))
-    }));
-    setOrderDirty(true);
-    await qc.invalidateQueries({ queryKey: ["images"] });
-  };
-
-  const onLogout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    window.location.href = "/login";
-  };
-
-  const allTags = Array.from(new Set(sortedItems.flatMap((item) => item.tags))).slice(0, 30);
-
-  const onDragStart = (event: DragEvent<HTMLDivElement>, key: string, group: GroupId) => {
-    event.dataTransfer.setData("text/plain", JSON.stringify({ key, group }));
-  };
-
-  const handleDropReorder = (event: DragEvent<HTMLDivElement>, targetGroup: GroupId, targetKey: string) => {
-    const dragPayload = parseDragPayload(event);
-    if (!dragPayload) return;
-    if (dragPayload.group !== targetGroup) {
-      toast.warning("仅支持同分组内拖拽排序");
-      return;
-    }
-
-    const from = groupOrders[targetGroup].indexOf(dragPayload.key);
-    const to = groupOrders[targetGroup].indexOf(targetKey);
-    if (from >= 0 && to >= 0 && from !== to) {
-      setGroupOrders((prev) => ({
-        ...prev,
-        [targetGroup]: reorder(prev[targetGroup], from, to)
-      }));
-      setOrderDirty(true);
-    }
-  };
-
+};
+function thumb(item: ImageItem, enabled?: boolean) {
+  if (!enabled) return item.url;
   return (
-    <main className="min-h-screen bg-[linear-gradient(145deg,var(--background),var(--muted))] p-4 md:p-8">
-      <div className="mx-auto flex max-w-7xl flex-col gap-4">
-        <header className="flex flex-wrap items-center gap-3 rounded-2xl border bg-card/70 p-4 backdrop-blur">
-          <h1 className="mr-auto font-heading text-2xl font-bold">图库管理</h1>
-          <ThemeToggle />
-          <Button variant="outline" onClick={() => (window.location.href = "/upload")}>上传</Button>
-          <Button variant="outline" onClick={() => (window.location.href = "/settings/apikeys")}>API 密钥</Button>
-          <Button variant="ghost" onClick={onLogout}><LogOut className="mr-2 h-4 w-4" />退出</Button>
-        </header>
-
-        <Card className="p-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative min-w-56 flex-1">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
-              <Input className="pl-9" placeholder="搜索文件名/标签" value={search} onChange={(e) => setSearch(e.target.value)} />
-            </div>
-            <Tabs value={view} onValueChange={setView}>
-              <TabsList>
-                <TabsTrigger value="grid"><LayoutGrid className="mr-1 h-4 w-4" />网格</TabsTrigger>
-                <TabsTrigger value="list"><List className="mr-1 h-4 w-4" />列表</TabsTrigger>
-              </TabsList>
-            </Tabs>
-
-            <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
-              <DialogTrigger asChild>
-                <Button variant="outline" disabled={!selected.length}><Trash2 className="mr-1 h-4 w-4" />批量删除 {selected.length ? `(${selected.length})` : ""}</Button>
-              </DialogTrigger>
-              <DialogContent>
-                <DialogHeader>
-                  <DialogTitle>确认删除</DialogTitle>
-                  <DialogDescription>该操作不可撤销，将永久删除已选图片。</DialogDescription>
-                </DialogHeader>
-                <DialogFooter>
-                  <Button variant="outline" onClick={() => setDeleteOpen(false)}>取消</Button>
-                  <Button onClick={() => void deleteKeys(selected)}>确认删除</Button>
-                </DialogFooter>
-              </DialogContent>
-            </Dialog>
+    new URL(item.url).origin +
+    "/cdn-cgi/image/width=520,quality=82,format=auto/" +
+    item.url
+  );
+}
+export default function GalleryPanel({
+  view,
+  folder,
+  search,
+  tag,
+  setTag,
+  stats,
+  format,
+  changeFormat,
+  clear,
+  choose,
+}: Props) {
+  const [term, setTerm] = useState(search);
+  const [grid, setGrid] = useState(true);
+  const [height, setHeight] = useState(188);
+  const [selection, setSelection] = useState<string[]>([]);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<string[]>([]);
+  const [moving, setMoving] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const qc = useQueryClient();
+  const more = useRef<HTMLDivElement>(null);
+  const trash = view === "trash";
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setTerm(search.trim());
+      setSelection([]);
+      setPreview(null);
+    }, 270);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const {
+    data,
+    isPending,
+    isError,
+    isFetchingNextPage,
+    hasNextPage,
+    fetchNextPage,
+    refetch,
+    isFetching,
+  } = useInfiniteQuery({
+    queryKey: ["gallery", "images", view, folder, tag, term],
+    queryFn: ({ pageParam, signal }) => {
+      const p = new URLSearchParams({ view, limit: "24" });
+      if (term) p.set("search", term);
+      if (folder) p.set("folder", folder);
+      if (tag) p.set("tag", tag);
+      if (pageParam) p.set("cursor", pageParam);
+      return request<GalleryPage>("/api/images?" + p, undefined, "GET", signal);
+    },
+    initialPageParam: "",
+    getNextPageParam: (p) => p.nextCursor || undefined,
+    retry: 1,
+  });
+  const items = data?.pages.flatMap((p) => p.items) || [];
+  const selected = items.filter((i) => selection.includes(i.key));
+  const groups = new Map<string, ImageItem[]>();
+  for (const item of items) {
+    const date = dateLabel(item.uploadedAt);
+    if (!groups.has(date)) groups.set(date, []);
+    groups.get(date)!.push(item);
+  }
+  useEffect(() => {
+    const node = more.current;
+    if (!node || !hasNextPage || isError || isFetching) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) void fetchNextPage();
+      },
+      { rootMargin: "260px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [fetchNextPage, hasNextPage, isFetching, isError]);
+  function toggle(key: string) {
+    setSelection((prev) =>
+      prev.includes(key)
+        ? prev.filter((k) => k !== key)
+        : prev.length < 100
+          ? [...prev, key]
+          : prev,
+    );
+    if (selection.length >= 100 && !selection.includes(key))
+      toast.info("一次最多选择 100 张图片");
+  }
+  async function act(
+    data: Record<string, unknown>,
+    path = "/api/images",
+    method = "PATCH",
+  ) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await request(path, data, method);
+      if ("trash" in data || "folder" in data || path.endsWith("/delete")) {
+        setSelection([]);
+        setPreview(null);
+        setMoving(false);
+        setConfirm([]);
+      }
+      await qc.invalidateQueries({ queryKey: ["gallery"] });
+      toast.success(
+        path.endsWith("/delete")
+          ? "已永久删除"
+          : data.trash
+            ? "已放入回收站"
+            : data.trash === false
+              ? "已恢复"
+              : "已保存",
+      );
+    } catch (err) {
+      message(err);
+      void qc.invalidateQueries({ queryKey: ["gallery"] });
+    } finally {
+      setBusy(false);
+    }
+  }
+  const copyItems = (batch: ImageItem[]) =>
+    copy(batch.map((i) => link(i, format)).join("\n"));
+  const canSort = !term && !tag && !folder && view === "all" && !busy;
+  function reorder(e: DragEvent, rows: ImageItem[], target: string) {
+    if (!canSort) return;
+    e.preventDefault();
+    const key = e.dataTransfer.getData("application/x-zens-image");
+    if (!key || key === target) return;
+    const from = rows.map((i) => i.key);
+    if (!from.includes(key)) {
+      toast.info("请在同一天内拖动图片");
+      return;
+    }
+    const to = from.slice();
+    to.splice(from.indexOf(key), 1);
+    to.splice(from.indexOf(target), 0, key);
+    void act({ from, to }, "/api/images/order");
+  }
+  const viewed = items.find((i) => i.key === preview);
+  return (
+    <section className="gallery" aria-label="图库">
+      <div className="toolbar">
+        <div className="inline">
+          <select
+            aria-label="按标签筛选"
+            value={tag}
+            onChange={(e) => setTag(e.target.value)}
+          >
+            <option value="">全部标签</option>
+            {stats?.tags.map((t) => (
+              <option key={t.name} value={t.name}>
+                {t.name} ({t.count})
+              </option>
+            ))}
+          </select>
+          <button
+            className="icon"
+            title="刷新"
+            aria-label="刷新图库"
+            onClick={() => void refetch()}
+          >
+            <RefreshCw className={isFetching ? "spin" : ""} />
+          </button>
+        </div>
+        <div className="inline toolbar-right">
+          <label className="range-control" title="调整缩略图大小">
+            <input
+              aria-label="缩略图大小"
+              type="range"
+              min={112}
+              max={302}
+              value={height}
+              disabled={!grid}
+              onChange={(e) => setHeight(+e.target.value)}
+            />
+          </label>
+          <div className="segmented">
+            <button
+              aria-label="网格"
+              aria-pressed={grid}
+              onClick={() => setGrid(true)}
+            >
+              <LayoutGrid />
+            </button>
+            <button
+              aria-label="列表"
+              aria-pressed={!grid}
+              onClick={() => setGrid(false)}
+            >
+              <List />
+            </button>
           </div>
-
-          {allTags.length ? (
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button size="sm" variant={tag ? "outline" : "default"} onClick={() => setTag("")}>全部标签</Button>
-              {allTags.map((t) => (
-                <Button key={t} size="sm" variant={tag === t ? "default" : "outline"} onClick={() => setTag(t)}>{t}</Button>
-              ))}
-            </div>
-          ) : null}
-        </Card>
-
-        {SECTION_ORDER.map((groupId) => {
-          const list = sortedByGroup[groupId];
-          if (!list.length) return null;
-
-          return (
-            <section key={groupId} className="space-y-3">
-              <h2 className="font-heading text-xl font-semibold">{SECTION_LABEL[groupId]}</h2>
-              {view === "grid" ? (
-                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                  <AnimatePresence>
-                    {list.map((item) => {
-                      const formats = linkFormats(item.url, item.filename);
-                      const selectedState = selected.includes(item.key);
-                      return (
-                        <motion.div
-                          key={item.key}
-                          layout
-                          initial={{ opacity: 0, y: 8 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0 }}
-                          draggable
-                          onDragStartCapture={(e) => onDragStart(e, item.key, groupId)}
-                          onDropCapture={(e) => handleDropReorder(e, groupId, item.key)}
-                          onDragOverCapture={(e) => e.preventDefault()}
-                          className={cn("group relative overflow-hidden rounded-2xl border bg-card", selectedState && "ring-2 ring-primary")}
-                        >
-                          <img
-                            src={buildThumb(item.url)}
-                            alt={item.filename}
-                            className="h-52 w-full object-cover transition duration-300 group-hover:scale-105"
-                            loading="lazy"
-                            onError={(e) => handleThumbError(e, item.url)}
-                          />
-                          <div className="absolute left-2 top-2"><Checkbox checked={selectedState} onCheckedChange={(checked) => setSelected((prev) => checked ? [...new Set([...prev, item.key])] : prev.filter((k) => k !== item.key))} /></div>
-                          <div className="space-y-1 p-3">
-                            <p className="line-clamp-1 text-sm font-semibold">{item.filename}</p>
-                            <p className="text-xs text-muted-foreground">{formatBytes(item.size)} · {format(new Date(item.uploadedAt), "yyyy-MM-dd HH:mm")}</p>
-                            <div className="flex flex-wrap gap-1">
-                              {item.folder ? <Badge><Folder className="mr-1 h-3 w-3" />{item.folder}</Badge> : null}
-                              {item.tags.slice(0, 3).map((t) => <Badge key={t}>{t}</Badge>)}
-                            </div>
-                            <div className="mt-2 grid grid-cols-2 gap-2">
-                              <Button size="sm" variant="outline" onClick={() => void onCopy(formats.url)}><Copy className="mr-1 h-3.5 w-3.5" />URL</Button>
-                              <Button size="sm" variant="outline" onClick={() => void onCopy(formats.markdown)}>MD</Button>
-                              <Button size="sm" variant="outline" onClick={() => void onCopy(formats.html)}>HTML</Button>
-                              <Button size="sm" variant="outline" onClick={() => void onCopy(formats.bbcode)}>BBCode</Button>
-                            </div>
-                            <Button size="sm" className="mt-2 w-full" variant="ghost" onClick={() => void deleteKeys([item.key])}><Trash2 className="mr-1 h-3.5 w-3.5" />删除</Button>
-                          </div>
-                        </motion.div>
-                      );
-                    })}
-                  </AnimatePresence>
-                </div>
-              ) : (
-                <div className="overflow-hidden rounded-2xl border bg-card">
-                  <table className="w-full text-sm">
-                    <thead className="bg-muted/50 text-left">
-                      <tr>
-                        <th className="p-3">选择</th><th className="p-3">文件</th><th className="p-3">标签</th><th className="p-3">时间</th><th className="p-3">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {list.map((item) => {
-                        const selectedState = selected.includes(item.key);
-                        return (
-                          <tr key={item.key} className="border-t">
-                            <td className="p-3"><Checkbox checked={selectedState} onCheckedChange={(checked) => setSelected((prev) => checked ? [...new Set([...prev, item.key])] : prev.filter((k) => k !== item.key))} /></td>
-                            <td className="p-3">{item.filename} <span className="text-xs text-muted-foreground">({formatBytes(item.size)})</span></td>
-                            <td className="p-3">{item.tags.join(", ") || "-"}</td>
-                            <td className="p-3">{format(new Date(item.uploadedAt), "yyyy-MM-dd HH:mm")}</td>
-                            <td className="p-3">
-                              <Button size="sm" variant="outline" onClick={() => void onCopy(linkFormats(item.url, item.filename).markdown)}>复制 MD</Button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          );
-        })}
-
-        {!query.isLoading && !sortedItems.length ? (
-          <div className="flex min-h-60 items-center justify-center rounded-2xl border bg-card text-muted-foreground"><ImageOff className="mr-2 h-5 w-5" />暂无图片</div>
-        ) : null}
-
-        <div ref={loaderRef} className="flex h-14 items-center justify-center">
-          {query.isFetchingNextPage || query.isLoading ? <Loader2 className="h-5 w-5 animate-spin" /> : null}
+          <button
+            className="secondary"
+            disabled={!items.length}
+            onClick={() =>
+              setSelection(
+                selection.length ? [] : items.slice(0, 100).map((i) => i.key),
+              )
+            }
+          >
+            <CheckSquare />
+            {selection.length
+              ? "取消选择"
+              : items.length > 100
+                ? "选前 100 张"
+                : "全选"}
+          </button>
         </div>
       </div>
-    </main>
+      {trash && (
+        <p className="warning">
+          回收站里的图片仍占存储。使用直连 R2
+          的自定义图片域名时，原外链可能仍可访问。
+        </p>
+      )}
+      {isPending ? (
+        <div className="skeleton">
+          {[1, 2, 3, 4, 5, 6].map((i) => (
+            <i key={i} />
+          ))}
+        </div>
+      ) : isError ? (
+        <div className="empty">
+          <ImageOff />
+          <h3>图库加载失败</h3>
+          <button className="secondary" onClick={() => refetch()}>
+            重新加载
+          </button>
+        </div>
+      ) : null}
+      {!items.length && !isPending && !isError && (
+        <div className="empty">
+          <div className="empty-art">
+            <span />
+            <span />
+            <span />
+          </div>
+          <h3>
+            {term || tag
+              ? "没有找到匹配的图片"
+              : trash
+                ? "回收站是空的"
+                : view === "favorites"
+                  ? "还没有收藏"
+                  : "从第一张图片开始"}
+          </h3>
+          {term || tag ? (
+            <button className="secondary" onClick={clear}>
+              清除筛选
+            </button>
+          ) : view === "all" ? (
+            <>
+              <p>上传的图片会按日期排在这里。</p>
+              <button className="secondary" onClick={choose}>
+                选择图片
+              </button>
+            </>
+          ) : view === "favorites" ? (
+            <p>点亮图片上的爱心，方便下次找到它。</p>
+          ) : null}
+        </div>
+      )}
+      {Array.from(groups.entries()).map(([date, rows]) => (
+        <section key={date} className="date-group">
+          <h2>
+            {date}
+            <small>{rows.length} 张</small>
+          </h2>
+          <div
+            className={grid ? "photo-grid" : "photo-list"}
+            style={{ "--tile": height + "px" } as CSSProperties}
+          >
+            {rows.map((i) => {
+              const ratio =
+                i.width && i.height
+                  ? Math.max(0.68, Math.min(2.1, i.width / i.height))
+                  : 1.32;
+              const chosen = selection.includes(i.key);
+              return (
+                <article
+                  className={"photo" + (chosen ? " chosen" : "")}
+                  key={i.key}
+                  style={{ "--ratio": ratio } as CSSProperties}
+                  draggable={canSort}
+                  onDragStart={(e) =>
+                    e.dataTransfer.setData("application/x-zens-image", i.key)
+                  }
+                  onDragOver={(e) => {
+                    if (
+                      e.dataTransfer.types.includes("application/x-zens-image")
+                    )
+                      e.preventDefault();
+                  }}
+                  onDrop={(e) => reorder(e, rows, i.key)}
+                >
+                  <button
+                    className="open-photo"
+                    onClick={() =>
+                      selection.length ? toggle(i.key) : setPreview(i.key)
+                    }
+                    aria-label={"预览 " + i.filename}
+                  >
+                    <img
+                      draggable={false}
+                      src={
+                        trash
+                          ? "/api/preview?key=" + encodeURIComponent(i.key)
+                          : thumb(i, stats?.transform)
+                      }
+                      alt={i.filename}
+                      loading="lazy"
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (
+                          img.src !== i.url &&
+                          !trash &&
+                          !img.dataset.failed
+                        ) {
+                          img.dataset.failed = "1";
+                          img.src = i.url;
+                        } else if (!img.src.endsWith("/zens.svg"))
+                          img.src = "/zens.svg";
+                      }}
+                    />
+                    <span className="photo-name">
+                      <b>{i.filename}</b>
+                      <small>
+                        {formatBytes(i.size)}
+                        {i.folder ? " · " + i.folder : ""}
+                      </small>
+                    </span>
+                  </button>
+                  <button
+                    className="pick"
+                    aria-label={"选择 " + i.filename}
+                    aria-pressed={chosen}
+                    onClick={() => toggle(i.key)}
+                  >
+                    {chosen && <Check />}
+                  </button>
+                  <div className="photo-tools">
+                    {trash ? (
+                      <button
+                        title="恢复"
+                        aria-label="恢复图片"
+                        onClick={() => act({ keys: [i.key], trash: false })}
+                      >
+                        <RotateCcw />
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          title={i.favorite ? "取消收藏" : "收藏"}
+                          className={i.favorite ? "liked" : ""}
+                          aria-label={i.favorite ? "取消收藏" : "收藏"}
+                          onClick={() =>
+                            act({ keys: [i.key], favorite: !i.favorite })
+                          }
+                        >
+                          <Heart fill={i.favorite ? "currentColor" : "none"} />
+                        </button>
+                        <button
+                          aria-label={"复制 " + format}
+                          title={"复制 " + format}
+                          onClick={() => copyItems([i])}
+                        >
+                          <Copy />
+                        </button>
+                      </>
+                    )}
+                    {!grid && (
+                      <button
+                        aria-label="删除图片"
+                        onClick={() => setConfirm([i.key])}
+                      >
+                        <Trash2 />
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+      <div ref={more} className="loading-more">
+        {isFetchingNextPage ? (
+          <LoaderCircle className="spin" />
+        ) : hasNextPage ? (
+          <button className="quiet" onClick={() => fetchNextPage()}>
+            加载更多
+          </button>
+        ) : !!items.length && !isError ? (
+          "共 " + items.length + " 张图片"
+        ) : (
+          ""
+        )}
+      </div>
+      {!!selected.length && (
+        <div className="selection">
+          <button
+            className="icon"
+            onClick={() => setSelection([])}
+            aria-label="取消选择"
+          >
+            <X />
+          </button>
+          <b>{selected.length} 张</b>
+          {trash ? (
+            <button
+              className="secondary"
+              onClick={() => act({ keys: selection, trash: false })}
+            >
+              <RotateCcw />
+              恢复
+            </button>
+          ) : (
+            <>
+              <FormatSelector value={format} change={changeFormat} />
+              <button className="primary" onClick={() => copyItems(selected)}>
+                <Copy />
+                复制链接
+              </button>
+              <button
+                className="icon"
+                onClick={() => setMoving(true)}
+                aria-label="移动目录"
+                title="移动目录"
+              >
+                <FolderInput />
+              </button>
+            </>
+          )}
+          <button
+            className="danger icon"
+            title={trash ? "永久删除" : "放入回收站"}
+            aria-label="删除选中图片"
+            onClick={() => setConfirm(selection)}
+          >
+            <Trash2 />
+          </button>
+        </div>
+      )}
+      {viewed && (
+        <Viewer
+          key={viewed.key}
+          item={viewed}
+          items={items}
+          format={format}
+          changeFormat={changeFormat}
+          open={setPreview}
+          save={act}
+          remove={() => setConfirm([viewed.key])}
+        />
+      )}
+      <Dialog
+        open={!!confirm.length}
+        onOpenChange={(v) => {
+          if (!v) setConfirm([]);
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>
+            {trash ? "永久删除" : "移入回收站"} {confirm.length} 张图片？
+          </DialogTitle>
+          <DialogDescription>
+            {trash
+              ? "原始文件会从 R2 删除，已经发布的链接将失效。该操作无法撤销。"
+              : "之后可以在回收站恢复。通过本站访问的链接会暂时失效，直连 R2 的链接可能仍可使用。"}
+          </DialogDescription>
+          <div className="modal-actions">
+            <button className="secondary" onClick={() => setConfirm([])}>
+              取消
+            </button>
+            <button
+              className="primary destructive"
+              disabled={busy}
+              onClick={() =>
+                trash
+                  ? act({ keys: confirm }, "/api/images/delete", "POST")
+                  : act({ keys: confirm, trash: true })
+              }
+            >
+              {trash ? "永久删除" : "移入回收站"}
+            </button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={moving} onOpenChange={setMoving}>
+        <DialogContent>
+          <DialogTitle>调整保存目录</DialogTitle>
+          <DialogDescription>
+            只更新图库分类，原图片链接不变。留空即移回根目录。
+          </DialogDescription>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void act({
+                keys: selection,
+                folder: new FormData(e.currentTarget).get("folder"),
+              });
+            }}
+          >
+            <input
+              className="field"
+              name="folder"
+              list="known-folders"
+              aria-label="新目录"
+              placeholder="根目录"
+            />
+            <div className="modal-actions">
+              <button disabled={busy} className="primary">
+                确认移动
+              </button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </section>
   );
 }

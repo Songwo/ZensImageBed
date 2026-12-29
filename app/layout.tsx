@@ -1,33 +1,25 @@
 import type { Metadata } from "next";
-import { Space_Grotesk, Manrope } from "next/font/google";
 import "./globals.css";
 import { Providers } from "@/components/providers";
 import { Toaster } from "sonner";
 
-const heading = Space_Grotesk({ subsets: ["latin"], variable: "--font-heading" });
-const body = Manrope({ subsets: ["latin"], variable: "--font-body" });
-export const runtime = "edge";
-
 export const metadata: Metadata = {
-  title: {
-    default: "ZensImage | Cloudflare R2 图床",
-    template: "%s | ZensImage"
-  },
-  description: "一个高颜值、可私有管理、支持直传 Cloudflare R2 的现代图床应用。",
-  icons: {
-    icon: [{ url: "/site-icon.png", type: "image/png" }],
-    apple: "/site-apple-icon.png",
-    shortcut: "/site-icon.png"
-  }
+  title: { default: "ZensImage · 我的图库", template: "%s · ZensImage" },
+  description: "管理、分享和保存你的图片",
+  icons: { icon: "/zens.svg", apple: "/site-apple-icon.png" },
+  robots: { index: false, follow: false },
 };
-
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
   return (
     <html lang="zh-CN" suppressHydrationWarning>
-      <body className={`${heading.variable} ${body.variable} antialiased`}>
+      <body>
         <Providers>
           {children}
-          <Toaster richColors position="top-right" />
+          <Toaster position="top-center" closeButton />
         </Providers>
       </body>
     </html>

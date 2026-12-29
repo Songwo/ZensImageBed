@@ -1,406 +1,142 @@
-# ZensImage
+<p align="center"><img src="public/zens.svg" width="66" alt="" /></p>
 
-<p align="center">
-  <img src="./faviconio-logo/logo.png" alt="ZensImage Logo" width="220" />
-</p>
+# ZensImage 2
 
-<p align="center">
-  一个面向个人/小团队的 Cloudflare R2 图床，支持登录保护、预签名直传、分组排序、批量管理。
-</p>
+一个可以部署到 Cloudflare Workers 的个人图床。默认进入图库，在同一页选择、拖入或粘贴图片，上传后直接复制链接。支持桌面与手机、浅色与暗色主题。
 
-<p align="center">
-  <a href="#8-外部-api-接口供第三方应用调用">📡 开放 API 接口</a> ·
-  <a href="#81-申领-api-key">申领 API Key</a> ·
-  <a href="#82-上传图片">接口文档</a> ·
-  <a href="#83-java-调用示例okhttp">Java 示例</a>
-</p>
+**[从旧版升级](#从旧版升级) · [全新部署](#全新部署) · [本地运行](#本地运行) · [接口说明](#api)**
 
----
+![ZensImage 上传区插画](public/coast.svg)
 
-## 1. 项目简介
+- **图库**按日期排列。网格和列表可以切换，支持全库搜索、目录和标签筛选、收藏、批量移动、回收站和大图详情。可在未筛选的全部图片中拖动同一天的图片排序。
+- **上传队列**最多同时处理 3 张，支持单独取消和重试。批量复制按选图顺序输出 URL、Markdown、HTML 或 BBCode。浏览器会记住上次选的链接格式。
+- **图片处理**默认原样上传。可将静态 JPEG / PNG 转成最长边不超过 2400 像素的 WebP，或清除 JPEG / PNG 常见的 EXIF、定位与文本元数据。直接移除 JPEG 的 EXIF 也会去掉方向标记。标签建议取自文件名，点选后才会应用到本批图片。
+- **存储**由 R2 保存原图，D1 保存图库索引、排序、标签和动态密钥摘要。列表从 D1 分页查询，无需逐张请求 R2 元数据。Next.js 导出静态界面，Worker 负责登录、API 和图片访问。只需部署这一个 Worker。
 
-`ZensImage` 是一个基于 Next.js 15 的现代图床应用，重点是“好看 + 好用 + 可低成本长期部署”。
+## 从旧版升级
 
-核心特性：
+> [!IMPORTANT]
+> **要保留旧外链，请继续使用原来的 R2 桶和图片域名。** 保留原来的管理站域名和路由才能让第三方应用继续使用已有的 API 地址。迁移不会自动切换 DNS、复制图片或删除旧数据。新站需要重新登录，已打开的旧图库请刷新后再翻页。
 
-- 登录后才能上传与管理（cookie session）
-- 预签名直传 R2（浏览器直传，不走服务器中转）
-- 图片管理页支持搜索、标签筛选、无限滚动、批量删除
-- 图片链接一键复制（URL / Markdown / HTML / BBCode）
-- 按时间分组（今天/本周/更早）并支持分组独立拖拽排序
-- 排序持久化到 Cloudflare KV（可回退 R2）
-- 深浅主题 + 现代化仪表盘风格
-- **开放 API 接口**：支持 API Key 鉴权，Java / Python / Go 等任意后端直接上传图片，一键申领密钥，适合博客、CMS 等场景
+### 1. 先检查旧站
 
----
+- 备份旧 R2 对象、排序数据、环境变量和 DNS 设置。记录几条有代表性的旧图片链接，包括带中文目录的链接。
+- v1 将动态 API 密钥明文保存到 `.imagebed/meta/apikeys.json`。若图片桶开放读取，先确认自定义域和 `r2.dev` 两条路径均无法访问内部文件，清除相关缓存。自定义域可用 WAF 规则拦截 `/.imagebed/`。单独检查 `r2.dev`，自定义域的规则无法覆盖它。若它承担旧外链，请先将敏感文件隔离到私有位置。任何可能已暴露的密钥都应轮换。参阅 [R2 公开访问](https://developers.cloudflare.com/r2/buckets/public-buckets/)。
+- 使用 Node.js 24、npm 和已开通 R2 的 Cloudflare 账户。在项目根目录运行 `npm ci`，然后 `npx wrangler login`。确认所选账户拥有原桶。
 
-## 2. 技术栈
+### 2. 创建独立的 v2 站点
 
-- Next.js 15（App Router + Route Handlers）
-- TypeScript（strict）
-- Tailwind CSS v4
-- shadcn/ui 风格组件
-- TanStack Query v5
-- zod + react-hook-form
-- framer-motion
-- sonner
-- next-themes
-- Cloudflare R2（S3 兼容）
-- Cloudflare KV（排序持久化，推荐）
+替换下面两项示例值。第一条仅预览计划。第二条使用新名字创建 Worker 和 D1，在原桶建立绑定，执行数据库迁移并发布新站。
 
----
-
-## 3. 本地开发
-
-### 3.1 安装依赖
-
-```bash
-npm install
+```sh
+npm run setup -- --bucket original-pics --domain https://img.example.com --plan
+npm run setup -- --bucket original-pics --domain https://img.example.com
 ```
 
-### 3.2 配置环境变量
+首次运行会生成两个**只保存在本机**的配置文件。不要上传到 Git。请另行安全备份。
 
-复制 `.env.example` 为 `.env.local`，填写你的值：
+| 文件 | 用途 |
+| --- | --- |
+| `wrangler.local.jsonc` | 独立 Worker 名称、原桶 `IMAGES`、图片域 `R2_PUBLIC_DOMAIN`、新 D1 的 `DB` 绑定 |
+| `.env.production.json` | 随机生成的 `ADMIN_PASSWORD` 和 `SESSION_SECRET`，通过 Wrangler 作为 Secrets 发布。登录时从这里读取密码 |
 
-```bash
-cp .env.example .env.local
+如果使用旧静态 `API_KEY`，可在本机的 `.env.production.json` 增加同名字段并执行 `npm run deploy:upgrade`。也可用 `npx wrangler secret put API_KEY --config wrangler.local.jsonc` 单独设置。不要把密钥放入 `vars` 或 `NEXT_PUBLIC_*`。
+
+**旧排序在 KV 时**，在 `wrangler.local.jsonc` 顶层加入下面的绑定，再运行 `npm run deploy:upgrade`。旧排序在 R2 时默认读取 `.imagebed/meta/order.json`，自定义过路径的用户可在 `vars` 中指定 `ORDER_R2_KEY`。
+
+```json
+"kv_namespaces": [{ "binding": "ORDER_KV", "id": "原 KV 命名空间 ID" }]
 ```
 
-### 3.3 启动开发
+### 3. 建立索引，再切换流量
 
-```bash
+1. 打开新 Worker 的临时地址，登录后进入「存储与迁移」。核对图片域名，点击「导入图片」。每批最多扫描 40 个对象，请保持页面打开。内部文件、空对象和不支持的扩展名会跳过。重复执行只补缺失记录，已整理的标签、逻辑目录和收藏会保留。
+2. 如果需要恢复旧版排序，等图片全部导完再点击「导入排序」。此操作会覆盖相关图片现在的排列。导入成功并核验后可解除旧 KV 绑定。
+3. 仅在确认旧动态密钥未外露时选择「导入密钥」。D1 保存摘要及展示前缀。已撤销的密钥无法通过再次导入恢复。旧明文文件不会自动删除，核验后应妥善隔离或清理。
+4. 对照旧记录抽查数量、中文目录、旧链接、搜索、排序和 API 上传。原桶仍是共享的，测试中请勿永久删除真实图片。暂停旧站写入，再补导一次图片，最后将原管理域切换到新 Worker。图片域名继续指向原来的 R2 桶。
+5. 回退时可将管理域切回保留的 v1 只读站点。v2 的收藏、标签调整、密钥和排序不会回写旧配置。需要持久保留这些数据时请备份 D1。
+
+**后续更新**使用 `npm run deploy:upgrade`，它会读取本地绑定和 Secrets，执行构建、D1 迁移和发布。如果第一次配置意外中断，先检查已创建的资源与本地配置，补齐 `DB.database_id` 和 `IMAGES.bucket_name` 后再运行更新命令。不要重复创建生产资源。
+
+## 全新部署
+
+全新安装默认使用私有 R2 桶。图片上传后可通过站点的 `/file/<对象键>` 公开查看。管理页和 API 密钥受登录保护，请勿上传需要保密的内容。
+
+### Cloudflare 部署按钮
+
+使用包含 v2 代码的公开 GitHub 仓库作为 [Deploy to Cloudflare](https://developers.cloudflare.com/workers/platform/deploy-buttons/) 模板。选择一个新的 Worker 名称和新的 `IMAGES`、`DB` 资源，确认以下配置后发布。
+
+- 设置独立的 `ADMIN_PASSWORD` 与至少 32 个字符的随机 `SESSION_SECRET`。可在本机运行 `node -p "require('node:crypto').randomBytes(32).toString('hex')"` 生成后者。
+- 构建命令为 `npm run build`，部署命令为 `npm run deploy`。部署脚本按绑定名 `DB` 运行远程迁移，随后发布静态资源与 Worker。
+- 生产环境建议在正式上传前先配置稳定域名。可设置 `PUBLIC_BASE_URL=https://photos.example.com` 将默认 `/file/` 链接固定在该域名。若指定 `R2_PUBLIC_DOMAIN`，则优先生成直连 R2 的图片地址。
+- Workers Builds 会在连接的仓库写入实际资源标识。后续修改请保留这些绑定，避免覆盖成空白模板。
+
+### 本地一条命令发布
+
+先安装 Node.js 24，运行 `npm ci` 并通过 `npx wrangler login` 选择账户。执行 `npm run setup -- --plan` 可离线查看计划。准备好后运行以下命令，脚本会新建 R2、D1 和 Worker，生成生产凭据并完成发布。
+
+```sh
+npm run setup
+```
+
+已有图片的用户请使用上面的[旧站升级命令](#从旧版升级)，避免新建空桶。
+
+## 本地运行
+
+```sh
+npm ci
+node -e "const key=()=>require('node:crypto').randomBytes(24).toString('hex');require('node:fs').writeFileSync('.dev.vars','ADMIN_PASSWORD='+key()+'\nSESSION_SECRET='+key()+'\n',{flag:'wx'})"
 npm run dev
 ```
 
-打开 `http://localhost:3000`。
+也可以复制 `.dev.vars.example` 为 `.dev.vars` 后自行填写。打开 Wrangler 显示的本地地址，使用本地文件中的管理员密码登录。运行时仅使用本地模拟的 R2、D1。修改界面后重新构建静态资源。
 
----
+| 命令 | 用途 |
+| --- | --- |
+| `npm run verify` | ESLint、前后端类型检查、自动化测试、生产构建和 Wrangler 部署预检，无远程发布 |
+| `npm test` | 在 Miniflare 中验证旧 API、授权、迁移、分页、排序、删除、恢复和图片处理 |
+| `npm run db:local` | 只更新本地 D1 |
+| `npm start` | 使用已有的 `out` 目录运行本地 Worker |
+| `npm run check:worker` | 对已构建的应用执行 Wrangler dry-run |
 
-## 4. 环境变量说明
+## API
 
-> 可以直接配置在 Cloudflare Pages 的环境变量里，本地 `.env.local` 仅用于本地调试。
+原第三方接口为 `POST /api/upload/direct`。使用 `Authorization: Bearer <API_KEY>` 和 `multipart/form-data`。必填字段为 `file`，可选字段为 `folder` 和逗号分隔的 `tags`。在「API 密钥」页面创建密钥时请立即保存，之后只展示前缀。静态密钥独立于动态列表。
 
-### 4.1 必填
-
-- `R2_ACCOUNT_ID`：Cloudflare Account ID
-- `R2_ACCESS_KEY_ID`：R2 API Token 的 Access Key ID
-- `R2_SECRET_ACCESS_KEY`：R2 API Token 的 Secret Key
-- `R2_BUCKET_NAME`：R2 桶名
-- `R2_PUBLIC_DOMAIN`：图片访问域名（自定义域或 `*.r2.dev`）
-- `ADMIN_PASSWORD`：登录密码
-- `SESSION_SECRET`：会话签名密钥（建议 32+ 随机字符）
-
-### 4.2 上传限制
-
-- `MAX_FILE_SIZE`：单文件最大字节数（默认 `10485760` = 10MB）
-- `MAX_FILES_PER_UPLOAD`：服务端单次最多签名文件数（默认 `20`）
-- `NEXT_PUBLIC_MAX_FILES_PER_UPLOAD`：前端单次最多选择文件数（默认 `20`）
-
-### 4.3 排序持久化
-
-- `ORDER_STORAGE_BACKEND`：`kv` 或 `r2`（推荐 `kv`）
-- `KV_ORDER_NAMESPACE_ID`：使用 KV 时必填
-- `CF_ACCOUNT_ID`：使用 KV 时必填
-- `CF_API_TOKEN`：使用 KV 时必填（需 KV 读写权限）
-- `ORDER_R2_KEY`：使用 R2 存排序时的对象路径（默认 `.imagebed/meta/order.json`）
-
-### 4.4 `.env` 是否需要双引号？
-
-通常不需要，直接 `KEY=value` 即可。
-
-只有这些情况建议加引号：
-
-- 值里有空格
-- 值里有 `#`
-- 值前后需要保留空白
-
----
-
-## 5. 小白部署到 Cloudflare（推荐流程）
-
-## 5.1 创建 R2 Bucket
-
-1. Cloudflare 控制台 -> `R2` -> `Create bucket`
-2. 记录桶名（对应 `R2_BUCKET_NAME`）
-3. 在 R2 中创建 API Token（S3 访问）并拿到：
-- Access Key ID
-- Secret Access Key
-
-## 5.2 配置 R2 公网访问域
-
-二选一：
-
-1. 使用 R2 Dev 域名（`https://pub-xxx.r2.dev`）
-2. 绑定你自己的域名（推荐）
-
-把最终访问域写入：`R2_PUBLIC_DOMAIN`
-
-## 5.3 配置 R2 CORS（非常关键）
-
-如果你要浏览器直传（本项目默认），必须给 Bucket 配 CORS，否则会出现 `No 'Access-Control-Allow-Origin'`。
-
-在 R2 Bucket 的 CORS 配置里填：
-
-```json
-[
-  {
-    "AllowedOrigins": [
-      "http://localhost:3000",
-      "https://<your-pages-project>.pages.dev",
-      "https://<your-custom-domain>"
-    ],
-    "AllowedMethods": ["GET", "HEAD", "PUT", "POST", "DELETE"],
-    "AllowedHeaders": ["*"],
-    "ExposeHeaders": ["ETag"],
-    "MaxAgeSeconds": 3600
-  }
-]
+```sh
+curl -H "Authorization: Bearer $API_KEY" \
+  -F "file=@cover.png" -F "folder=posts" -F "tags=blog,cover" \
+  https://your-admin.example.com/api/upload/direct
 ```
-
-## 5.4 （可选）创建 KV 用于排序持久化
-
-1. Cloudflare 控制台 -> `Workers & Pages` -> `KV` -> `Create namespace`
-2. 记录 namespace id（对应 `KV_ORDER_NAMESPACE_ID`）
-3. 创建 API Token，赋予该命名空间读写权限（`CF_API_TOKEN`）
-
-## 5.5 创建 Pages 项目并连接 Git 仓库
-
-1. Cloudflare -> `Workers & Pages` -> `Create application` -> `Pages` -> `Connect to Git`
-2. 选择本仓库
-3. 构建配置：
-- Build command: `npm run cf:build`
-- Build output directory: `.vercel/output/static`
-- Node.js: `20+`
-
-> 不要把输出目录设置为 `.next`。  
-> `.next/cache/webpack/*.pack` 可能超过 Cloudflare Pages 25 MiB 文件限制，出现：
-> `Pages only supports files up to 25 MiB in size`。
-
-## 5.6 在 Pages 项目中配置环境变量
-
-Pages 项目 -> `Settings` -> `Environment variables`：
-
-把第 4 节中的变量填进去（建议在 `Production` 和 `Preview` 都配置）。
-
-## 5.7 触发部署
-
-- 点 `Save and Deploy`
-- 部署成功后访问你的 Pages 域名
-
----
-
-## 6. Cloudflare 部署后检查清单
-
-- 能打开 `/login` 并用 `ADMIN_PASSWORD` 登录
-- `/upload` 能成功上传（无 CORS 报错）
-- `/gallery` 能看到上传文件
-- 拖拽排序刷新后不丢（KV/R2 持久化生效）
-- 链接复制格式正常
-
----
-
-## 7. 常见问题
-
-### 7.1 `No 'Access-Control-Allow-Origin' header`
-
-原因：R2 CORS 没配好。
-
-处理：按上文 `5.3` 配置，并确认 `AllowedOrigins` 包含你当前访问域。
-
-### 7.2 `Failed to execute 'setRequestHeader' ... non ISO-8859-1`
-
-原因：请求头包含了中文/Unicode 元数据。
-
-处理：项目已内置编码修复；拉取最新代码并重启服务。
-
-### 7.3 上传 URL 出现双斜杠 `//`
-
-原因：文件夹字段前后多余 `/`。
-
-处理：项目已在服务端自动清洗。
-
----
-
-## 8. 外部 API 接口（供第三方应用调用）
-
-> ZensImage 提供开放的图片上传 API，任何后端语言（Java / Python / Go / PHP 等）都可以直接调用，无需浏览器 session，适合博客系统、CMS、自动化脚本等场景。
-
-### 8.1 申领 API Key
-
-**方式一：网页后台申领（推荐）**
-
-1. 用管理员账号登录你的图床
-2. 点击顶部导航栏的 **「API 密钥」** 按钮，或直接访问 `/settings/apikeys`
-3. 填写 Key 名称（如「我的博客」），点击「创建」
-4. **立即复制完整 Key 保存**，关闭弹窗后仅显示前缀，无法再次查看
-5. 可随时删除某个 Key 来撤销其访问权限
-
-**方式二：环境变量静态配置**
-
-在 Cloudflare Pages 环境变量中设置：
-
-```
-API_KEY=your_static_api_key
-```
-
-> 网页动态创建的 Key 和环境变量静态 Key 都有效，可同时使用。
-
-### 8.3 上传图片
-
-**`POST /api/upload/direct`**
-
-请求格式：`multipart/form-data`
-
-| 字段 | 类型 | 必填 | 说明 |
-|------|------|:----:|------|
-| `file` | File | ✓ | 图片文件 |
-| `tags` | String | | 逗号分隔标签，如 `blog,avatar` |
-| `folder` | String | | 存储目录，如 `posts` |
-
-响应示例：
 
 ```json
 {
-  "key": "2026-03-29/posts/uuid-photo.jpg",
-  "url": "https://your-domain.com/2026-03-29/posts/uuid-photo.jpg",
-  "filename": "photo.jpg",
-  "size": 102400,
-  "remaining": 19
+  "key": "2026-01-02/posts/uuid-cover.png",
+  "url": "https://img.example.com/2026-01-02/posts/uuid-cover.png",
+  "filename": "cover.png",
+  "size": 15580,
+  "remaining": 9
 }
 ```
 
-错误码：`400` 参数错误 | `401` Key 无效 | `429` 频率限制
+[Java、Spring Boot、Python 和 curl 旧版调用示例](docs/clients.md)
 
-### 8.4 Java 调用示例（OkHttp）
+- 新上传限 JPG / JPEG、PNG、GIF、WebP、AVIF。默认单张 10 MiB，每批 20 张。服务端核对扩展名、内容类型、文件特征、实际字节数和图片尺寸。拒绝超出 1.2 亿像素的图片。旧桶中其他格式的既有直链仍由原域提供。
+- API 每把密钥每分钟最多 10 次尝试，登录与签名另行限流。收到 `429` 时参考 `Retry-After`。错误响应保留 `message`。跨域浏览器调用需要配置 `API_ALLOWED_ORIGINS`，例如 `https://blog.example.com,https://editor.example.com`。后端程序和同源请求无需配置。
+- 老网页仍可向 `POST /api/upload/presign` 提交 `{ "files": [{ "filename": "a.png", "contentType": "image/png", "size": 123 }] }`。对返回的各个 `signedUrl` 使用原样的 `signedHeaders` 执行 PUT。默认由 Worker 接收并校验，成功后直接可用。不要依赖签名 URL 的域名或手动拼接图片链接。
+- 登录、退出、图片分页、分组排序和密钥管理继续使用 `/api/auth/login`、`/api/auth/logout`、`/api/images`、`/api/images/order` 和 `/api/apikeys`。排序后端标识更新为 `d1`。分页游标应使用当前响应返回的 `nextCursor`。
+- 为兼容旧客户端，`POST /api/images/delete` 仍会**永久删除**已收录图片。新版界面默认先用 `PATCH /api/images` 移入回收站，其间本站 `/file/` 停止提供该图。直连 R2 的外链或已有 CDN 缓存仍可能有效。目录调整只改 D1 分类，原对象键保持不变。
 
-```java
-MediaType MEDIA_TYPE = MediaType.parse("image/jpeg");
+## 可选配置
 
-RequestBody fileBody = RequestBody.create(new File("/path/to/photo.jpg"), MEDIA_TYPE);
+| 配置 | 用途 |
+| --- | --- |
+| `MAX_FILE_SIZE` / `MAX_FILES_PER_UPLOAD` | 每张字节数与每批数量，硬上限分别为 25 MiB 和 50 张 |
+| `IMAGE_TRANSFORMS=true` | 在已启用 [Cloudflare 图片转换](https://developers.cloudflare.com/images/optimization/transformations/) 的自定义图片域上尝试缩略图，加载失败回退原图。默认懒加载原图 |
+| `STAGING` | 可选的第二个 R2 绑定，用于网页直传。必须是独立的私有暂存桶，不能与 `IMAGES` 共用 |
+| `STAGING_BUCKET_NAME` / `R2_ACCOUNT_ID` | 私有暂存桶的名称和账户 ID |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 只授权暂存桶的 S3 凭据，作为 Worker Secrets 提供 |
 
-MultipartBody body = new MultipartBody.Builder()
-    .setType(MultipartBody.FORM)
-    .addFormDataPart("file", "photo.jpg", fileBody)
-    .addFormDataPart("tags", "blog,article")
-    .addFormDataPart("folder", "posts")
-    .build();
+暂存模式需要以上全部配置。为暂存桶配置只允许管理站域名、PUT 方法与 `Content-Type` 的 [CORS 规则](https://developers.cloudflare.com/r2/buckets/cors/)，设置生命周期规则清理中断的上传。新版网页会请求 `preferR2: true`，先 PUT 到暂存桶，再调用 `POST /api/upload/complete`。校验成功后才会写入原图桶。默认安装无需 S3 凭据和桶跨域规则。
 
-Request request = new Request.Builder()
-    .url("https://your-imagebed.com/api/upload/direct")
-    .header("Authorization", "Bearer " + API_KEY)
-    .post(body)
-    .build();
-
-try (Response response = client.newCall(request).execute()) {
-    String json = response.body().string();
-    // 从 json 中取 "url" 字段即为图片公开访问地址
-}
-```
-
-### 8.5 Spring Boot 示例（RestTemplate）
-
-```java
-@Service
-public class ImageBedService {
-
-    private static final String UPLOAD_URL = "https://your-imagebed.com/api/upload/direct";
-    private static final String API_KEY = "zib_your_api_key_here";
-
-    public String uploadImage(MultipartFile file) throws Exception {
-        RestTemplate restTemplate = new RestTemplate();
-
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.MULTIPART_FORM_DATA);
-        headers.set("Authorization", "Bearer " + API_KEY);
-
-        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
-        body.add("file", new MultipartInputStreamFileResource(
-            file.getInputStream(), file.getOriginalFilename()));
-        body.add("folder", "blog");
-
-        HttpEntity<MultiValueMap<String, Object>> request = new HttpEntity<>(body, headers);
-        ResponseEntity<Map> response = restTemplate.postForEntity(UPLOAD_URL, request, Map.class);
-
-        return (String) response.getBody().get("url"); // 返回公开访问地址
-    }
-}
-```
-
-### 8.6 Python 示例（requests）
-
-```python
-import requests
-
-API_KEY = "zib_your_api_key_here"
-UPLOAD_URL = "https://your-imagebed.com/api/upload/direct"
-
-def upload_image(file_path: str, folder: str = "", tags: str = "") -> str:
-    with open(file_path, "rb") as f:
-        resp = requests.post(
-            UPLOAD_URL,
-            headers={"Authorization": f"Bearer {API_KEY}"},
-            files={"file": f},
-            data={"folder": folder, "tags": tags},
-        )
-    resp.raise_for_status()
-    return resp.json()["url"]  # 返回公开访问地址
-
-# 使用示例
-url = upload_image("./photo.jpg", folder="blog", tags="python,demo")
-print(url)
-```
-
-### 8.7 curl 快速测试
-
-```bash
-curl -X POST https://your-imagebed.com/api/upload/direct \
-  -H "Authorization: Bearer YOUR_API_KEY" \
-  -F "file=@/path/to/photo.jpg" \
-  -F "tags=test" \
-  -F "folder=demo"
-```
-
----
-
-## 9. 目录结构（核心）
-
-```text
-app/
-  api/
-    auth/login
-    auth/logout
-    upload/presign      # 浏览器预签名直传
-    upload/direct       # 外部 API 直传（API Key 鉴权）
-    images
-    images/delete
-    images/order
-    apikeys             # API Key 管理接口
-  login/
-  upload/
-  gallery/
-  settings/apikeys/    # API Key 管理页面
-lib/
-  auth.ts
-  r2.ts
-  order-store.ts
-  rate-limit.ts
-  apikey-store.ts      # API Key 存储
-components/
-  upload-panel.tsx
-  gallery-panel.tsx
-  ui/*
-```
-
----
-
-## 9. 脚本命令
-
-- `npm run dev`：本地开发
-- `npm run typecheck`：类型检查
-- `npm run build`：生产构建
-
----
-
-## 10. License
-
-可按你的需求改成 MIT / Apache-2.0 / 私有协议。
+D1 与 R2 属于两个独立服务。若 R2 写入完成后 D1 暂时不可用，可在「存储与迁移」重新导入图片补齐索引。修改过的目录、标签、回收站标记、收藏与排序以 D1 为准，请单独备份。
