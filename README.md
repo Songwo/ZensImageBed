@@ -6,7 +6,20 @@
 
 **[从旧版升级](#从旧版升级) · [全新部署](#全新部署) · [本地运行](#本地运行) · [接口说明](#api)**
 
-![ZensImage 上传区插画](public/coast.svg)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Songwo/ZensImageBed/tree/4de9713d73748ebc45639b566eff3fe1df27efd6)
+
+**已有图床请使用[旧站升级流程](#从旧版升级)。** 上方按钮用于新装，固定到这次通过测试的 [v2 代码版本](https://github.com/Songwo/ZensImageBed/tree/4de9713d73748ebc45639b566eff3fe1df27efd6)。
+
+![ZensImage v2 桌面图库实拍](docs/gallery.jpg)
+
+<details>
+<summary>查看批量上传和手机界面</summary>
+
+![上传完成后可逐张或批量复制链接](docs/upload.jpg)
+
+<img src="docs/mobile.jpg" alt="手机上传队列" width="320" />
+
+</details>
 
 - **图库**按日期排列。网格和列表可以切换，支持全库搜索、目录和标签筛选、收藏、批量移动、回收站和大图详情。可在未筛选的全部图片中拖动同一天的图片排序。
 - **上传队列**最多同时处理 3 张，支持单独取消和重试。批量复制按选图顺序输出 URL、Markdown、HTML 或 BBCode。浏览器会记住上次选的链接格式。
@@ -64,12 +77,15 @@ npm run setup -- --bucket original-pics --domain https://img.example.com
 
 ### Cloudflare 部署按钮
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Songwo/ZensImageBed/tree/4de9713d73748ebc45639b566eff3fe1df27efd6)
+
 使用包含 v2 代码的公开 GitHub 仓库作为 [Deploy to Cloudflare](https://developers.cloudflare.com/workers/platform/deploy-buttons/) 模板。选择一个新的 Worker 名称和新的 `IMAGES`、`DB` 资源，确认以下配置后发布。
 
 - 设置独立的 `ADMIN_PASSWORD` 与至少 32 个字符的随机 `SESSION_SECRET`。可在本机运行 `node -p "require('node:crypto').randomBytes(32).toString('hex')"` 生成后者。
 - 构建命令为 `npm run build`，部署命令为 `npm run deploy`。部署脚本按绑定名 `DB` 运行远程迁移，随后发布静态资源与 Worker。
 - 生产环境建议在正式上传前先配置稳定域名。可设置 `PUBLIC_BASE_URL=https://photos.example.com` 将默认 `/file/` 链接固定在该域名。若指定 `R2_PUBLIC_DOMAIN`，则优先生成直连 R2 的图片地址。
 - Workers Builds 会在连接的仓库写入实际资源标识。后续修改请保留这些绑定，避免覆盖成空白模板。
+- 如果控制台无法读取固定版本，或项目名称、构建命令与上面不符，使用下一节的本地部署命令。
 
 ### 本地一条命令发布
 
